@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Clip Finder</title>
+<meta name="claude:search" content="A sports video clipper. Upload a video, drag a box around a player or object, find the moments it appears and download each as a clip. A highlight maker with a scoreboard look.">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0);--bg:#111629;--card:#1b2239;--ink:#eef1f8;--mute:#a9b3cc;--go:#e8bd55;--hot:#c8486f;--ice:#6fb7cc;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:16px/1.45 Archivo,system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:20px}
+h1,h2{font-family:Archivo,system-ui,sans-serif;margin:0 0 8px}
+header{padding:12px 0;border-bottom:1px solid #35405f}
+h1{font-size:36px;font-weight:700;letter-spacing:-.01em}
+section{background:var(--card);padding:18px;margin-top:20px;border-radius:8px;border:1px solid #35405f}
+h2{font-size:20px;font-weight:600}
+p{margin:6px 0;color:var(--mute)}
+input{accent-color:var(--hot);max-width:100%}
+input[type=file]{width:100%;padding:22px 12px;border:1px dashed #56648c;border-radius:8px;background:transparent}
+input::file-selector-button{font:600 16px Archivo,sans-serif;background:var(--ice);color:#130a2a;border:0;border-radius:4px;padding:10px 14px;margin-right:10px;cursor:pointer}
+input[type=url],input[type=number]{font:inherit;color:var(--ink);background:var(--bg);border:1px solid #56648c;border-radius:4px;padding:9px}
+input[type=url]{width:100%}input[type=number]{width:5em}
+input[type=range]{width:100%}
+canvas{width:100%;display:block;touch-action:none;cursor:crosshair;background:#000}
+button{font:600 15px Archivo,system-ui,sans-serif;background:var(--go);color:#130a2a;border:0;border-radius:4px;padding:9px 20px;cursor:pointer}
+button:hover:not(:disabled){filter:brightness(1.1)}
+#find,.get{background:var(--hot);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+button:focus-visible,input:focus-visible{outline:3px solid var(--ice);outline-offset:3px}
+progress{width:100%;height:12px;accent-color:var(--hot);margin-top:12px}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:12px}
+.clip{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px;margin-top:10px;background:var(--bg);border-left:3px solid var(--go)}
+.clip span{flex:1;min-width:150px;font:600 16px Archivo,system-ui,sans-serif}
+video{width:100%;display:block;background:#000}
+.stage{position:relative}#mark{position:absolute;border:3px solid var(--go);pointer-events:none}
+.btn{display:inline-block;font:600 15px Archivo,system-ui,sans-serif;color:var(--ink);border:1px solid var(--ice);border-radius:4px;padding:9px 20px;text-decoration:none}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Clip Finder</h1><p>Find and download every moment your player is on screen.</p></header>
+<section>
+<h2>Add your video</h2>
+<input type="file" id="file" accept="video/*">
+<p>Need a video from YouTube? Save it as a file, then add it above.</p>
+<p><a class="btn" href="https://app.ytsave.to/en4/" target="_blank" rel="noopener noreferrer">Open YTSave</a></p>
+</section>
+<section id="pick" hidden>
+<h2>Box your subject</h2>
+<p>Play the video or move the slider to a clear view, then drag a tight box. Drag inside to move it, or drag its bottom-right corner to resize.</p>
+<canvas id="cv"></canvas>
+<input type="range" id="seek" min="0" step="0.05" value="0" aria-label="Video position">
+<div class="row">
+<button id="pp">Play</button>
+<label>Clip length (seconds) <input type="number" id="len" min="2" max="60" value="8"></label>
+<button id="find" disabled>Find clips</button>
+<button id="stop" hidden>Stop search</button>
+</div>
+<progress id="bar" max="1" value="0" aria-label="Search progress" hidden></progress>
+<p id="status" role="status"></p>
+</section>
+<section id="results" hidden>
+<h2>Your clips</h2>
+<label>Match strictness <input type="range" id="strict" min="0.3" max="0.85" step="0.01" value="0.55"></label>
+<p>Wrong moments showing up? Slide right. Missing some? Slide left.</p>
+<div class="stage"><video id="v" controls playsinline></video><div id="mark" hidden></div></div>
+<p id="save" role="status">Each download records the clip in real time. Keep this tab open while it does.</p>
+<div id="list"></div>
+</section>
+<video id="work" playsinline preload="auto" hidden></video>
+</main>
+<script>
+const $=id=>document.getElementById(id),v=$('v'),w=$('work'),cv=$('cv'),cx=cv.getContext('2d');
+const small=document.createElement('canvas'),sx=small.getContext('2d',{willReadFrequently:true});
+let box=null,drag=null,hits=[],busy=false,cancel=false,cache={},url,previewEnd=null;
+let dl=null;const ready=(window.claude?claude.use('downloads'):Promise.resolve(null)).then(d=>dl=d).catch(()=>{});
+
+const once=(el,ev)=>new Promise(r=>el.addEventListener(ev,r,{once:true}));
+async function go(t){if(Math.abs(w.currentTime-t)<.001&&w.readyState>=2)return;const p=once(w,'seeked');w.currentTime=t;await p}
+const fmt=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');
+
+
+
+$('file').onchange=async e=>{
+ const f=e.target.files[0];if(!f||busy)return;
+ if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(f);
+ box=null;hits=[];cache={};$('results').hidden=true;$('find').disabled=true;
+ w.onerror=()=>{$('pick').hidden=false;$('status').textContent='This browser can’t play that file. Try an MP4.'};
+ w.src=url;v.src=url;await once(w,'loadeddata');
+ cv.width=w.videoWidth;cv.height=w.videoHeight;$('seek').max=w.duration;$('seek').value=0;
+ $('pick').hidden=false;$('status').textContent='';draw();
+};
+function draw(){
+ cx.drawImage(w,0,0,cv.width,cv.height);
+ if(!box)return;
+ const s=cv.width/cv.clientWidth;
+ cx.strokeStyle='#f2b705';cx.lineWidth=3*s;cx.strokeRect(box.x,box.y,box.w,box.h);
+ cx.fillStyle='#f2b705';cx.fillRect(box.x+box.w-7*s,box.y+box.h-7*s,14*s,14*s);
+}
+$('seek').oninput=()=>{if(!busy)w.currentTime=+$('seek').value};
+w.addEventListener('seeked',()=>{if(!busy)draw()});
+$('pp').onclick=()=>{if(busy)return;if(w.paused)w.play();else w.pause()};
+w.onplay=()=>{$('pp').textContent='Pause';(function tick(){if(w.paused)return;if(!busy){draw();$('seek').value=w.currentTime}requestAnimationFrame(tick)})()};
+w.onpause=()=>{$('pp').textContent='Play';if(!busy){$('seek').value=w.currentTime;draw()}};
+
+const at=e=>{const r=cv.getBoundingClientRect(),c=(n,m)=>Math.max(0,Math.min(m,n));return{x:c((e.clientX-r.left)*cv.width/r.width,cv.width),y:c((e.clientY-r.top)*cv.height/r.height,cv.height)}};
+cv.onpointerdown=e=>{
+ if(busy)return;w.pause();const p=at(e),g=18*cv.width/cv.clientWidth;cv.setPointerCapture(e.pointerId);
+ if(box&&Math.abs(p.x-box.x-box.w)<g&&Math.abs(p.y-box.y-box.h)<g)drag={x:box.x,y:box.y};
+ else if(box&&p.x>box.x&&p.x<box.x+box.w&&p.y>box.y&&p.y<box.y+box.h)drag={move:1,x:p.x-box.x,y:p.y-box.y};
+ else drag={x:p.x,y:p.y};
+};
+cv.onpointermove=e=>{
+ if(!drag)return;const p=at(e);
+ if(drag.move){box.x=Math.max(0,Math.min(cv.width-box.w,p.x-drag.x));box.y=Math.max(0,Math.min(cv.height-box.h,p.y-drag.y))}
+ else box={x:Math.min(p.x,drag.x),y:Math.min(p.y,drag.y),w:Math.abs(p.x-drag.x),h:Math.abs(p.y-drag.y)};
+ draw();
+};
+cv.onpointerup=cv.onpointercancel=()=>{drag=null;$('find').disabled=!box||box.w<8||box.h<8};
+
+/* Appearance matching: each pixel becomes one of 64 colors; windows are compared by color mix and layout. */
+function frame(){
+ sx.drawImage(w,0,0,small.width,small.height);
+ const d=sx.getImageData(0,0,small.width,small.height).data,b=new Uint8Array(d.length/4);
+ for(let i=0;i<b.length;i++)b[i]=(d[i*4]>>6)*16+(d[i*4+1]>>6)*4+(d[i*4+2]>>6);
+ return b;
+}
+function describe(b,x,y,bw,bh){
+ const h=new Float32Array(64),g=[];
+ for(let j=0;j<12;j++)for(let i=0;i<8;i++){const c=b[(y+((j+.5)*bh/12|0))*small.width+x+((i+.5)*bw/8|0)];h[c]+=1/96;g.push(c)}
+ return{h,g};
+}
+function score(a,c){
+ let s=0,m=0;for(let i=0;i<64;i++)s+=Math.min(a.h[i],c.h[i]);
+ for(let i=0;i<96;i++)m+=a.g[i]==c.g[i];
+ return .7*s+.3*m/96;
+}
+$('find').onclick=async()=>{
+ w.pause();busy=true;cancel=false;cache={};hits=[];$('find').disabled=true;$('stop').hidden=false;$('file').disabled=true;
+ small.width=Math.min(320,cv.width);small.height=Math.round(small.width*cv.height/cv.width);
+ const k=small.width/cv.width;
+ await go(+$('seek').value);
+ const bx=box.x*k|0,by=box.y*k|0,bw=Math.max(4,box.w*k|0),bh=Math.max(4,box.h*k|0);
+ const ref=describe(frame(),bx,by,bw,bh);
+ for(let t=0;t<w.duration&&!cancel;t+=.5){
+  await go(t);const b=frame();let best=0,pos=null;
+  for(const z of[.7,1,1.4]){
+   const ww=Math.round(bw*z),hh=Math.round(bh*z);
+   for(let y=0;y+hh<=small.height;y+=Math.max(2,hh/6|0))for(let x=0;x+ww<=small.width;x+=Math.max(2,ww/6|0)){const s=score(ref,describe(b,x,y,ww,hh));if(s>best){best=s;pos=[x/small.width,y/small.height,ww/small.width,hh/small.height]}}
+  }
+  hits.push({t,s:best,p:pos});
+  $('bar').hidden=false;$('bar').value=t/w.duration;$('status').textContent='Searching '+fmt(t)+' of '+fmt(w.duration);
+  await new Promise(r=>setTimeout(r));
+ }
+ busy=false;$('bar').hidden=true;$('stop').hidden=true;$('find').disabled=false;$('file').disabled=false;
+ $('status').textContent=cancel?'Search stopped. Showing what was found.':'Search finished.';
+ $('results').hidden=false;list();
+};
+$('stop').onclick=()=>cancel=true;
+
+function list(){
+ const L=Math.max(2,Math.min(60,+$('len').value||8)),D=w.duration,out=[];let end=0;
+ for(const h of hits)if(h.s>=+$('strict').value&&h.t>=end){const a=Math.max(end,Math.min(h.t-1,D-L),0);end=Math.min(D,a+L);out.push([a,end])}
+ $('list').replaceChildren(...out.map(([a,b],i)=>{
+  const row=document.createElement('div');row.className='clip';
+  const name=document.createElement('span');name.textContent=`Clip ${i+1}: ${fmt(a)} to ${fmt(b)}`;
+  const play=document.createElement('button');play.textContent='Preview';
+  play.onclick=()=>{previewEnd=b;v.currentTime=a;v.play();v.scrollIntoView({block:'nearest'})};
+  const get=document.createElement('button');get.textContent='Download';get.className='get';get.disabled=busy;
+  get.onclick=()=>download(a,b,i+1,get);
+  row.append(name,play,get);return row;
+ }));
+ if(!out.length)$('list').textContent='No matches. Slide strictness left, or draw a new box.';
+}
+$('strict').oninput=$('len').onchange=()=>{if(hits.length&&!busy)list()};
+v.ontimeupdate=()=>{if(previewEnd!==null&&v.currentTime>=previewEnd){v.pause();previewEnd=null}};
+
+(function mark(){
+ const m=$('mark'),t=v.currentTime;let h=null;
+ for(const x of hits)if(x.p&&Math.abs(x.t-t)<=.5&&(!h||Math.abs(x.t-t)<Math.abs(h.t-t)))h=x;
+ m.hidden=!h||h.s<+$('strict').value;
+ if(!m.hidden)['left','top','width','height'].forEach((k,i)=>m.style[k]=h.p[i]*100+'%');
+ requestAnimationFrame(mark);
+})();
+
+async function record(a,b){
+ await go(a);
+ const cap=w.captureStream||w.mozCaptureStream;let stream,paint;
+ if(cap){await w.play();stream=cap.call(w)}
+ else{const c=document.createElement('canvas');c.width=cv.width;c.height=cv.height;const x=c.getContext('2d');paint=setInterval(()=>x.drawImage(w,0,0),33);stream=c.captureStream(30);await w.play()}
+ const type=['video/mp4','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+ const rec=new MediaRecorder(stream,type?{mimeType:type}:{}),parts=[];
+ rec.ondataavailable=e=>parts.push(e.data);
+ const done=once(rec,'stop');rec.start();
+ await new Promise(r=>{const id=setInterval(()=>{if(w.currentTime>=b||w.ended){clearInterval(id);r()}},50)});
+ rec.stop();w.pause();clearInterval(paint);await done;
+ return new Blob(parts,{type:rec.mimeType});
+}
+async function download(a,b,n,btn){
+ if(busy)return;const msg=$('save'),key=a+'-'+b;w.pause();
+ busy=true;$('find').disabled=$('file').disabled=true;document.querySelectorAll('.get').forEach(x=>x.disabled=true);
+ try{
+  await ready;
+  msg.textContent='Recording clip '+n+'…';
+  const blob=cache[key]||(cache[key]=await record(a,b));
+  const name=`clip-${n}.${blob.type.includes('mp4')?'mp4':'webm'}`;
+  if(dl)await dl.save({filename:name,data:blob});
+  else{const u=URL.createObjectURL(blob),l=document.createElement('a');l.href=u;l.download=name;document.body.append(l);l.click();l.remove();setTimeout(()=>URL.revokeObjectURL(u),60000)}
+  msg.textContent='Saved clip '+n+'.';
+ }catch(e){msg.textContent='Clip not saved. '+(e.message||'Try again.')}
+ busy=false;$('find').disabled=$('file').disabled=false;document.querySelectorAll('.get').forEach(x=>x.disabled=false);
+}
+</script>
+</body>
+</html>
